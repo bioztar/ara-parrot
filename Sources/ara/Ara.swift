@@ -920,8 +920,18 @@ struct Run: ParsableCommand {
                     }
                     let seconds = Double(samples.count) / AudioCapture.targetSampleRate
                     let rms = computeRMS(samples)
+                    // Two numbers because they answer different questions. The
+                    // mean says how much of the recording was speech and is
+                    // what the log line has always shown; the loudest window
+                    // says whether the microphone heard anything at all, which
+                    // is what `diagnose` is for. The mean dilutes with length
+                    // and rejected long real utterances as silence — see
+                    // `EmptyDictation.peakRMS`.
+                    let peak = EmptyDictation.peakRMS(
+                        samples, sampleRate: AudioCapture.targetSampleRate)
                     FileHandle.standardError.write(Data(
-                        String(format: "○ captured %.2fs · rms %.3f\n", seconds, rms).utf8
+                        String(format: "○ captured %.2fs · rms %.3f · peak %.3f\n",
+                               seconds, rms, peak).utf8
                     ))
                     if dumpWav, !samples.isEmpty {
                         let path = "/tmp/ara-last.wav"
@@ -967,7 +977,7 @@ struct Run: ParsableCommand {
                             // transcript, and a real utterance is kept by its
                             // rms rather than by having produced words.
                             if let empty = EmptyDictation.diagnose(
-                                sampleCount: samples.count, seconds: seconds, rms: rms,
+                                sampleCount: samples.count, seconds: seconds, rms: peak,
                                 leadingSilence: EmptyDictation.leadingSilence(
                                     samples, sampleRate: AudioCapture.targetSampleRate),
                                 transcript: text)

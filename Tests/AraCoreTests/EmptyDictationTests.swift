@@ -205,4 +205,42 @@ struct HallucinatedSilenceTests {
                                         transcript: "yes")
                 == nil)
     }
+
+    // MARK: - The loudest window, not the mean
+
+    /// A minute of real speech with ordinary pauses in it. The mean rms of the
+    /// whole buffer lands under the silence floor — which is what rejected
+    /// long utterances as "only silence" — while the loudest window is a clear
+    /// 0.05, because the person did speak.
+    @Test("a long utterance with pauses is not silence")
+    func longUtteranceIsNotSilence() {
+        let rate = 16_000.0
+        var samples = [Float](repeating: 0, count: Int(rate * 60))
+        // Six seconds of quiet speech spread through the minute: three times
+        // the silence floor while it is happening, and a mean under the floor
+        // once the pauses are averaged in. Those are the two properties the
+        // false "only silence" needed, and they are what a quiet microphone
+        // held through a paragraph actually looks like.
+        for second in stride(from: 0, to: 60, by: 10) {
+            let start = Int(Double(second) * rate)
+            for i in start..<(start + Int(rate)) {
+                samples[i] = (i % 2 == 0) ? 0.015 : -0.015
+            }
+        }
+        let mean = computeRMS(samples)
+        let peak = EmptyDictation.peakRMS(samples, sampleRate: rate)
+        #expect(mean < EmptyDictation.silenceRMS)
+        #expect(peak > EmptyDictation.silenceRMS)
+        #expect(EmptyDictation.diagnose(sampleCount: samples.count, seconds: 60,
+                                        rms: peak, leadingSilence: 0,
+                                        transcript: "a real sentence") == nil)
+    }
+
+    @Test("a buffer with no sound in it still reads as silence")
+    func trueSilenceStaysSilence() {
+        let rate = 16_000.0
+        let samples = [Float](repeating: 0, count: Int(rate * 60))
+        #expect(EmptyDictation.peakRMS(samples, sampleRate: rate)
+                < EmptyDictation.silenceRMS)
+    }
 }

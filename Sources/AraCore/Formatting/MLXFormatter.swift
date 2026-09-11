@@ -333,7 +333,91 @@ public final class MLXFormatter: AraEngine.Formatter, @unchecked Sendable {
     /// network" a property of the API rather than of a guard someone might
     /// later move. The download lives in `MLXModel.download`, reachable only
     /// from the CLI.
+    /// Hands back the GPU buffers an utterance finished with.
+    ///
+    /// ## The 3.4 GB daemon
+    ///
+    /// Measured on a running install: `footprint` reported 3427 MB, of which
+    /// **3238 MB was IOAccelerator across 3127 regions** — Metal buffers, not
+    /// the process heap (RSS was 60 MB, which is why `ps` and Activity
+    /// Monitor's memory column disagree so wildly here).
+    ///
+    /// Not a leak in the ordinary sense. MLX does not return a freed buffer to
+    /// the system; it keeps it for the next allocation of that size, and a
+    /// formatting daemon allocates a KV cache per utterance sized by
+    /// `maxTokens(forCharacters:)` — so every longer dictation mints a bucket
+    /// the cache then holds for the life of the process. `ARA_MLX_MEM=1 swift
+    /// test --filter MLXMemory`, seven generations of growing length:
+    ///
+    /// ```
+    /// loaded     active 831 MB · cache  792 MB
+    /// 1 sent.    active 831 MB · cache  998 MB
+    /// 4 sent.    active 831 MB · cache 1585 MB
+    /// 32 sent.   active 831 MB · cache 3284 MB
+    /// ```
+    ///
+    /// Active memory — the weights — never moves, so nothing is holding live
+    /// arrays. The cache is the entire growth. With this call, the same bench:
+    ///
+    /// ```
+    /// loaded     active 831 MB · cache  793 MB
+    /// 1 sent.    active 831 MB · cache   21 MB
+    /// 24 sent.   active 831 MB · cache   91 MB
+    /// ```
+    ///
+    /// ## Why not `Memory.cacheLimit`
+    ///
+    /// Tried first, as the one-line version, and it does nothing here: set to
+    /// 256 MB before the load, it reads back as **15564 MB** — the device
+    /// default — by the time a generation runs, because initialising the Metal
+    /// device re-establishes its own limits over anything set earlier. A knob
+    /// that silently reverts is worse than no knob, so the limit is gone and
+    /// this explicit release is the whole mechanism.
+    ///
+    /// ## It does not go on the dictation path
+    ///
+    /// Measured, because "one call, how expensive can it be" was wrong.
+    /// `ARA_MLX_BENCH=1 swift test --filter MLXLatency`, same machine, same
+    /// debug build, six real transcripts:
+    ///
+    /// | | median | max |
+    /// |---|---|---|
+    /// | without the release | 1347 ms | 1454 ms |
+    /// | releasing inline, per generation | 1672 ms | 1740 ms |
+    ///
+    /// A third of a second on every utterance, against a 2500 ms deadline that
+    /// already loses sometimes — paid so the *next* utterance can re-allocate
+    /// what this one just handed back. So the release is fired off the path
+    /// once the rewrite has been returned: by then the user has their text and
+    /// the GPU is idle until they press the key again, which is the moment
+    /// there is nothing to slow down.
+    ///
+    /// And only when there is something to give back — `cacheMemory` under the
+    /// ceiling means the last release already ran and this utterance reused
+    /// what it left.
+    static let heldMemoryCeilingBytes = 256 * 1024 * 1024
+
+    /// Hands the buffers back, if enough have piled up to be worth it.
+    ///
+    /// Must be called from inside a `withError` scope — it touches the
+    /// allocator, and MLX's default error handler prints and calls `exit(-1)`;
+    /// a bare call took the test runner down with it in a build with no kernel
+    /// library, which is exactly what the daemon would have done.
+    static func releaseHeldMemoryIfNeeded() {
+        guard MLX.Memory.cacheMemory > heldMemoryCeilingBytes else { return }
+        MLX.Memory.clearCache()
+    }
+
+    /// The off-path form: detached so the generation returns first, `utility`
+    /// so it never competes with a generation the user is waiting on.
+    static func scheduleHeldMemoryRelease() {
+        Task.detached(priority: .utility) {
+            try? withError { releaseHeldMemoryIfNeeded() }
+        }
+    }
+
     private static let loadBundledModel: Load = {
+
         // `withError` is load-bearing, not defensive: MLX's default error
         // handler prints and calls `exit(-1)`. Without the scope, a missing
         // Metal library — the state every plain `swift build` binary is in,
@@ -387,6 +471,9 @@ public final class MLXFormatter: AraEngine.Formatter, @unchecked Sendable {
                 instructions: instructions,
                 generateParameters: MLXFormatter.generateParameters(
                     forCharacters: prompt.count))
+            // Whatever this generation's outcome — a truncated rewrite holds
+            // the largest cache of all — and after it, never during.
+            defer { MLXFormatter.scheduleHeldMemoryRelease() }
             do {
                 return try await withError {
                     // `streamDetails` rather than `respond`, for one value:
