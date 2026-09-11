@@ -162,18 +162,23 @@ fi
 # produces a bundle that signs, verifies, and is then rejected minutes later by
 # a service — which is why they are set in one place rather than three.
 IDENTITY="${ARA_SIGN_IDENTITY:--}"
+# `${a[@]+"${a[@]}"}` rather than a plain `"${a[@]}"`: macOS ships bash 3.2,
+# where expanding an empty array under `set -u` is an "unbound variable" error
+# — so the ad-hoc path, the one every contributor without a Developer ID takes,
+# died on the first `codesign` line before signing anything.
 SIGN_EXTRA=()
 if [ "$IDENTITY" != "-" ]; then
     SIGN_EXTRA=(--timestamp --entitlements packaging/Ara.entitlements)
     echo "→ signing as $IDENTITY"
 fi
 
-if ! codesign --force "${SIGN_EXTRA[@]}" --sign "$IDENTITY" \
+if ! codesign --force ${SIGN_EXTRA[@]+"${SIGN_EXTRA[@]}"} --sign "$IDENTITY" \
         "$APP/Contents/MacOS/mlx.metallib" 2>/dev/null; then
     echo "could not sign the Metal kernel library" >&2
     exit 1
 fi
-if ! codesign --force --options runtime "${SIGN_EXTRA[@]}" --sign "$IDENTITY" "$APP"; then
+if ! codesign --force --options runtime ${SIGN_EXTRA[@]+"${SIGN_EXTRA[@]}"} \
+        --sign "$IDENTITY" "$APP"; then
     echo "signing failed — the bundle would be reported as damaged" >&2
     exit 1
 fi
