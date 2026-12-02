@@ -155,20 +155,25 @@ fi
 # signature, which is what a contributor with no Apple account gets and what
 # the honest "unsigned, right-click to open" install has always been.
 #
-# A real Developer ID changes three things, and all three are required
-# together: the timestamp (notarization refuses a signature without one), the
-# entitlements (the hardened runtime is already on, so the microphone has to be
-# asked for by name), and the identity itself. Getting one of the three wrong
-# produces a bundle that signs, verifies, and is then rejected minutes later by
-# a service — which is why they are set in one place rather than three.
+# The entitlements are NOT Developer-ID-specific, and tying them to the identity
+# was a real defect: `--options runtime` is passed unconditionally below, so an
+# ad-hoc build had the hardened runtime on with no entitlements at all. The
+# runtime then refuses the microphone before TCC is ever consulted — which does
+# not look like a permission failure from the outside. The app records, every
+# buffer arrives zero-filled, no prompt is shown, and the app never appears in
+# System Settings > Privacy & Security > Microphone, where there is no way to
+# add it by hand. Diagnosed on a from-source install that dictated silence for
+# an hour. Every build asks for audio input by name; only the timestamp, which
+# notarization requires and which needs Apple's timestamp server, is particular
+# to a real identity.
 IDENTITY="${ARA_SIGN_IDENTITY:--}"
 # `${a[@]+"${a[@]}"}` rather than a plain `"${a[@]}"`: macOS ships bash 3.2,
 # where expanding an empty array under `set -u` is an "unbound variable" error
 # — so the ad-hoc path, the one every contributor without a Developer ID takes,
 # died on the first `codesign` line before signing anything.
-SIGN_EXTRA=()
+SIGN_EXTRA=(--entitlements packaging/Ara.entitlements)
 if [ "$IDENTITY" != "-" ]; then
-    SIGN_EXTRA=(--timestamp --entitlements packaging/Ara.entitlements)
+    SIGN_EXTRA+=(--timestamp)
     echo "→ signing as $IDENTITY"
 fi
 
@@ -182,6 +187,16 @@ if ! codesign --force --options runtime ${SIGN_EXTRA[@]+"${SIGN_EXTRA[@]}"} \
     echo "signing failed — the bundle would be reported as damaged" >&2
     exit 1
 fi
+# Verified, not assumed: the microphone entitlement is the one capability this
+# app cannot work without, and a bundle missing it fails in the least legible
+# way there is — silence, no prompt, and no entry in System Settings to fix.
+# Asserted against the signed bundle rather than the file on disk, because what
+# matters is what the signature actually carries.
+if ! codesign -d --entitlements - "$APP" 2>/dev/null | grep -q 'com.apple.security.device.audio-input'; then
+    echo "the signed bundle carries no microphone entitlement — it would record silence" >&2
+    exit 1
+fi
+
 # Verified, not assumed: this is the check Gatekeeper's own evaluation starts
 # from, and the defect it catches is invisible until a user double-clicks.
 if ! codesign --verify "$APP" 2>/dev/null; then
